@@ -261,6 +261,21 @@ impl<T> Artifacts<T> {
             .and_then(|artifacts| artifacts.iter().find(|artifact| artifact.version == *version))
     }
 
+    /// Returns the `Artifact` with matching file, contract name, version and profile
+    pub fn find_artifact_with_profile(
+        &self,
+        file: &Path,
+        contract_name: &str,
+        version: &Version,
+        profile: &str,
+    ) -> Option<&ArtifactFile<T>> {
+        self.0.get(file).and_then(|contracts| contracts.get(contract_name)).and_then(|artifacts| {
+            artifacts
+                .iter()
+                .find(|artifact| artifact.version == *version && artifact.profile == profile)
+        })
+    }
+
     /// Returns true if this type contains an artifact with the given path for the given contract
     pub fn has_contract_artifact(&self, contract_name: &str, artifact_path: &Path) -> bool {
         self.get_contract_artifact_files(contract_name)
@@ -560,9 +575,9 @@ pub trait Artifact {
 
     /// Returns the runtime bytecode `sourceMap` as str if it was included in the compiler output
     fn get_source_map_deployed_str(&self) -> Option<Cow<'_, str>> {
-        match self.get_bytecode()? {
-            Cow::Borrowed(code) => code.source_map.as_deref().map(Cow::Borrowed),
-            Cow::Owned(code) => code.source_map.map(Cow::Owned),
+        match self.get_deployed_bytecode()? {
+            Cow::Borrowed(code) => code.bytecode.as_ref()?.source_map.as_deref().map(Cow::Borrowed),
+            Cow::Owned(code) => code.bytecode?.source_map.map(Cow::Owned),
         }
     }
 }
@@ -1173,6 +1188,7 @@ impl ArtifactOutput for MinimalCombinedArtifactsHardhatFallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn is_artifact() {
@@ -1241,5 +1257,27 @@ mod tests {
     fn test() {
         assert_artifact::<CompactContractBytecode>();
         assert_artifact::<CompactContractBytecodeCow<'static>>();
+    }
+
+    #[test]
+    fn deployed_source_map_string_uses_runtime_bytecode() {
+        let artifact = CompactContractBytecode {
+            abi: None,
+            bytecode: Some(CompactBytecode {
+                object: BytecodeObject::Bytecode(Default::default()),
+                source_map: Some("creation-map".to_string()),
+                link_references: BTreeMap::new(),
+            }),
+            deployed_bytecode: Some(CompactDeployedBytecode {
+                bytecode: Some(CompactBytecode {
+                    object: BytecodeObject::Bytecode(Default::default()),
+                    source_map: Some("runtime-map".to_string()),
+                    link_references: BTreeMap::new(),
+                }),
+                immutable_references: BTreeMap::new(),
+            }),
+        };
+
+        assert_eq!(artifact.get_source_map_deployed_str().as_deref(), Some("runtime-map"));
     }
 }
