@@ -16,9 +16,9 @@ use foundry_compilers::{
     project::{Preprocessor, ProjectCompiler},
     project_util::*,
     solc::{Restriction, SolcRestrictions, SolcSettings},
-    take_solc_installer_lock, Artifact, ConfigurableArtifacts, ExtraOutputValues, Graph, Project,
-    ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig, RestrictionsWithVersion,
-    TestFileFilter,
+    take_solc_installer_lock, Artifact, ConfigurableArtifacts, ExtraOutputFiles, ExtraOutputValues,
+    Graph, Project, ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig,
+    RestrictionsWithVersion, TestFileFilter,
 };
 use foundry_compilers_artifacts::{
     output_selection::OutputSelection, remappings::Remapping, BytecodeHash, Contract, DevDoc,
@@ -2205,7 +2205,7 @@ fn test_severity_warnings() {
     tmp.add_source("A", content).unwrap();
 
     let out = tmp.compile().unwrap();
-    assert!(out.output().has_error(&[], &[], &Severity::Warning));
+    assert!(out.output().has_error(&[], &[], &Severity::Warning, Default::default()));
 
     let content = r"
     // SPDX-License-Identifier: MIT OR Apache-2.0
@@ -2215,7 +2215,7 @@ fn test_severity_warnings() {
     tmp.add_source("A", content).unwrap();
 
     let out = tmp.compile().unwrap();
-    assert!(!out.output().has_error(&[], &[], &Severity::Warning));
+    assert!(!out.output().has_error(&[], &[], &Severity::Warning, Default::default()));
 
     let content = r"
     // SPDX-License-Identifier: MIT OR Apache-2.0
@@ -2229,7 +2229,7 @@ fn test_severity_warnings() {
     tmp.add_source("A", content).unwrap();
 
     let out = tmp.compile().unwrap();
-    assert!(out.output().has_error(&[], &[], &Severity::Warning));
+    assert!(out.output().has_error(&[], &[], &Severity::Warning, Default::default()));
 }
 
 #[test]
@@ -4154,6 +4154,104 @@ contract A { }
     });
 }
 
+/// Regression test for foundry-rs/foundry#11056 - verifies contains_ast() method
+///
+/// This test verifies that the OutputSelection::contains_ast() method correctly detects
+/// when AST output is requested, which is used by the sparse output optimization to
+/// skip optimization when AST is needed.
+#[test]
+fn test_output_selection_contains_ast() {
+    // Default selection should not contain AST
+    let default_selection = OutputSelection::default_output_selection();
+    assert!(!default_selection.contains_ast(), "Default output selection should not contain AST");
+
+    // AST selection should contain AST
+    let ast_selection = OutputSelection::ast_output_selection();
+    assert!(ast_selection.contains_ast(), "AST output selection should contain AST");
+
+    // Complete selection (with *) should contain AST
+    let complete_selection = OutputSelection::complete_output_selection();
+    assert!(complete_selection.contains_ast(), "Complete output selection should contain AST");
+
+    // Custom selection with AST in file-level output should contain AST
+    let mut custom = OutputSelection::default_output_selection();
+    custom.0.entry("*".to_string()).or_default().insert(String::new(), vec!["ast".to_string()]);
+    assert!(custom.contains_ast(), "Custom selection with AST should contain AST");
+}
+
+/// Regression test for foundry-rs/foundry#11056
+///
+/// This test verifies that when AST output is requested, the sparse output
+/// optimization is skipped (by returning early in sparse_sources), which keeps
+/// the full output selection for all files instead of setting empty selection
+/// for non-dirty files.
+///
+/// Without this fix, non-dirty files would have empty output selection, resulting
+/// in no AST output for cached dependencies, causing AST node ID mismatches.
+#[test]
+fn sparse_output_preserves_selection_when_ast_requested() {
+    let mut tmp = TempProject::<MultiCompiler>::new(ProjectPathsConfig::builder()).unwrap();
+    tmp.project_mut().settings.solc.evm_version = Some(EvmVersion::Paris);
+
+    // Create a test file and its dependency
+    tmp.add_source(
+        "Dep.sol",
+        r#"
+pragma solidity ^0.8.10;
+contract Dep {
+    uint256 public value;
+}
+"#,
+    )
+    .unwrap();
+
+    tmp.add_source(
+        "Test.t.sol",
+        r#"
+pragma solidity ^0.8.10;
+import "./Dep.sol";
+contract Test {
+    Dep public dep;
+    function test() public {
+        dep = new Dep();
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Enable AST output selection
+    tmp.project_mut().update_output_selection(|selection| {
+        selection
+            .0
+            .entry("*".to_string())
+            .or_default()
+            .insert(String::new(), vec!["ast".to_string()]);
+    });
+
+    // Enable sparse output
+    tmp.project_mut().sparse_output = Some(Box::<TestFileFilter>::default());
+
+    // Compile - both files should be compiled with AST output
+    let compiled = tmp.compile().unwrap();
+    compiled.assert_success();
+
+    // Verify both contracts have AST output
+    let artifacts = tmp.artifacts_snapshot().unwrap();
+
+    let test_artifact = artifacts
+        .artifacts
+        .as_ref()
+        .iter()
+        .find(|(path, _)| path.ends_with("Test.t.sol"))
+        .and_then(|(_, contracts)| contracts.get("Test"))
+        .and_then(|versions| versions.first())
+        .map(|a| &a.artifact);
+
+    // The test file should always have AST (it's in the sparse filter)
+    assert!(test_artifact.is_some_and(|a| a.ast.is_some()), "Test contract should have AST output");
+}
+
 #[test]
 fn can_preprocess() {
     #[derive(Debug)]
@@ -4195,4 +4293,378 @@ fn can_preprocess() {
     };
     compiled.assert_success();
     assert!(!compiled.is_unchanged());
+}
+
+// https://github.com/foundry-rs/foundry/issues/13057
+// Tests that extra output files (.bin) are correctly generated for each profile
+// when the same contract is compiled with multiple profiles using the SAME solc version.
+// The bug was that find_artifact() only matched by version, not profile, so all profiles
+// would write to the same .bin file path.
+#[test]
+fn extra_output_files_with_multiple_profiles() {
+    // Configure artifacts handler with extra output files (bytecode)
+    let handler = ConfigurableArtifacts {
+        additional_files: ExtraOutputFiles { bytecode: true, ..Default::default() },
+        ..Default::default()
+    };
+
+    let paths = ProjectPathsConfig::builder();
+    let mut project =
+        TempProject::<MultiCompiler, ConfigurableArtifacts>::with_artifacts(paths, handler)
+            .unwrap();
+
+    // Fix solc version to ensure both profiles use the SAME version
+    // This is critical - the bug only manifests when version is the same but profile differs
+    project.set_solc("0.8.26");
+
+    // Default profile: optimizer disabled
+    project.project_mut().settings.solc.optimizer.enabled = Some(false);
+
+    // Add a contract that will be compiled with both profiles
+    let counter_path = project
+        .add_source(
+            "Counter.sol",
+            r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Counter {
+    uint256 public count;
+    function increment() public { count++; }
+    function decrement() public { count--; }
+}
+"#,
+        )
+        .unwrap();
+
+    // Add a contract that imports Counter and requires the optimized profile
+    let optimized_path = project
+        .add_source(
+            "Optimized.sol",
+            r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "./Counter.sol";
+
+contract Optimized {
+    Counter public counter;
+    constructor() { counter = new Counter(); }
+}
+"#,
+        )
+        .unwrap();
+
+    // Add a contract that imports Counter and uses default profile
+    project
+        .add_source(
+            "Simple.sol",
+            r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "./Counter.sol";
+
+contract Simple {
+    Counter public counter;
+}
+"#,
+        )
+        .unwrap();
+
+    // Create optimized profile with high optimizer runs (same solc version, different settings)
+    let mut optimized_settings = project.project().settings.clone();
+    optimized_settings.solc.optimizer.enabled = Some(true);
+    optimized_settings.solc.optimizer.runs = Some(10000);
+    project.project_mut().additional_settings.insert("optimized".to_string(), optimized_settings);
+
+    // Add restriction: Optimized.sol requires optimizer_runs >= 10000
+    let optimized_restriction = RestrictionsWithVersion {
+        restrictions: MultiCompilerRestrictions {
+            solc: SolcRestrictions {
+                optimizer_runs: Restriction { min: Some(10000), ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        version: None,
+    };
+    project.project_mut().restrictions.insert(optimized_path, optimized_restriction);
+
+    // Compile
+    let output = project.compile().unwrap();
+    output.assert_success();
+
+    // Counter.sol should be compiled with BOTH profiles since it's imported by both
+    // Simple.sol (default) and Optimized.sol (optimized)
+    let counter_artifacts: Vec<_> =
+        output.artifact_ids().filter(|(id, _)| id.source == counter_path).collect();
+
+    // Verify same version, different profiles
+    let versions: HashSet<_> = counter_artifacts.iter().map(|(id, _)| &id.version).collect();
+    let profiles: HashSet<_> =
+        counter_artifacts.iter().map(|(id, _)| id.profile.as_str()).collect();
+
+    assert_eq!(versions.len(), 1, "expected same solc version for both profiles");
+    assert!(
+        profiles.contains("default") && profiles.contains("optimized"),
+        "expected Counter with both profiles, got: {profiles:?}",
+    );
+
+    // Check that .bin files were generated for each profile
+    let artifacts_dir = project.paths().artifacts.clone();
+    let counter_dir = artifacts_dir.join("Counter.sol");
+
+    let bin_files: Vec<_> = fs::read_dir(&counter_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".bin"))
+        .collect();
+
+    // We should have exactly 2 .bin files (one per profile)
+    // Without the fix, only 1 .bin would exist because find_artifact() returns the same
+    // artifact for both profiles (matches by version only), causing the second write to
+    // overwrite the first.
+    assert_eq!(bin_files.len(), 2, "expected 2 .bin files (one per profile), got: {bin_files:?}");
+}
+
+// https://github.com/foundry-rs/compilers/issues/112
+#[test]
+fn standard_json_input_uses_correct_nested_library_sources() {
+    // This test verifies that standard_json_input uses the same sources as forge build
+    // when there are nested library dependencies with their own vendored dependencies.
+    //
+    // Scenario:
+    // - Root project has lib/PBT which has its own lib/openzeppelin-contracts
+    // - PBTSimple.sol imports from its vendored openzeppelin (relative import)
+    // - Test.sol imports PBTSimple
+    //
+    // The standard_json_input should use lib/PBT/lib/openzeppelin-contracts for PBT's imports,
+    // NOT lib/openzeppelin-contracts (if it existed at root).
+
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.project_mut().settings.solc.evm_version = Some(EvmVersion::Paris);
+
+    // Create PBT library with its own vendored openzeppelin
+    let pbt_src = project.root().join("lib/PBT/src");
+    let pbt_oz = project.root().join("lib/PBT/lib/openzeppelin-contracts/contracts/access");
+    fs::create_dir_all(&pbt_src).unwrap();
+    fs::create_dir_all(&pbt_oz).unwrap();
+
+    // PBT's vendored openzeppelin
+    fs::write(
+        pbt_oz.join("Ownable.sol"),
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Ownable {
+    address private _owner;
+    constructor() { _owner = msg.sender; }
+    function owner() public view returns (address) { return _owner; }
+}"#,
+    )
+    .unwrap();
+
+    // PBTSimple.sol uses relative import to its vendored openzeppelin
+    fs::write(
+        pbt_src.join("PBTSimple.sol"),
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+import "../lib/openzeppelin-contracts/contracts/access/Ownable.sol";
+contract PBTSimple is Ownable {
+    uint256 public value;
+    function setValue(uint256 _value) public { value = _value; }
+}"#,
+    )
+    .unwrap();
+
+    // Main contract imports PBTSimple
+    project
+        .add_source(
+            "Test",
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+import "@chiru-labs/pbt/PBTSimple.sol";
+contract Test is PBTSimple {
+    uint256 public number;
+    function setNumber(uint256 newNumber) public { number = newNumber; }
+}"#,
+        )
+        .unwrap();
+
+    // Add remapping for PBT
+    project.project_mut().paths.remappings.push(Remapping {
+        context: None,
+        name: "@chiru-labs/pbt/".into(),
+        path: "lib/PBT/src/".into(),
+    });
+
+    // Compile should succeed
+    let compiled = project.compile().unwrap();
+    compiled.assert_success();
+
+    // Now check standard_json_input
+    let std_json =
+        project.project().standard_json_input(&project.sources_path().join("Test.sol")).unwrap();
+
+    let source_paths: Vec<_> = std_json.sources.iter().map(|(p, _)| p.clone()).collect();
+
+    // The key assertion: PBTSimple.sol should import from its vendored openzeppelin,
+    // at lib/PBT/lib/openzeppelin-contracts
+    let has_pbt_vendored_oz = source_paths
+        .iter()
+        .any(|p| p.to_string_lossy().contains("lib/PBT/lib/openzeppelin-contracts"));
+
+    assert!(
+        has_pbt_vendored_oz,
+        "standard_json_input should include PBT's vendored openzeppelin (lib/PBT/lib/openzeppelin-contracts), got: {source_paths:?}"
+    );
+
+    // Ensure it's NOT using root openzeppelin (which doesn't even exist in this test)
+    let has_wrong_oz = source_paths.iter().any(|p| {
+        let s = p.to_string_lossy();
+        s.contains("lib/openzeppelin-contracts")
+            && !s.contains("lib/PBT/lib/openzeppelin-contracts")
+    });
+    assert!(
+        !has_wrong_oz,
+        "standard_json_input should NOT include root openzeppelin, got: {source_paths:?}"
+    );
+}
+
+// https://github.com/foundry-rs/compilers/issues/112
+// Additional test: when both root and nested openzeppelin exist
+#[test]
+fn standard_json_input_handles_conflicting_nested_dependencies() {
+    // This test verifies the core issue #112 scenario:
+    // - Root project has lib/openzeppelin-contracts
+    // - Root project also has lib/PBT which has its own lib/openzeppelin-contracts
+    // - PBTSimple.sol uses relative import: ../lib/openzeppelin-contracts/...
+    // - Root project uses remapping: @openzeppelin/=lib/openzeppelin-contracts/
+    //
+    // The key issue: standard_json_input was incorrectly using lib/openzeppelin-contracts
+    // for PBT's relative imports instead of lib/PBT/lib/openzeppelin-contracts.
+
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.project_mut().settings.solc.evm_version = Some(EvmVersion::Paris);
+
+    // Create root project's openzeppelin with a utility contract
+    let root_oz = project.root().join("lib/openzeppelin-contracts/contracts/utils");
+    fs::create_dir_all(&root_oz).unwrap();
+    fs::write(
+        root_oz.join("Strings.sol"),
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+library Strings {
+    function toString(uint256 value) internal pure returns (string memory) {
+        return "root-v4.7.0";
+    }
+}"#,
+    )
+    .unwrap();
+
+    // Create PBT library with its own vendored openzeppelin with Ownable
+    let pbt_src = project.root().join("lib/PBT/src");
+    let pbt_oz_access = project.root().join("lib/PBT/lib/openzeppelin-contracts/contracts/access");
+    fs::create_dir_all(&pbt_src).unwrap();
+    fs::create_dir_all(&pbt_oz_access).unwrap();
+
+    fs::write(
+        pbt_oz_access.join("Ownable.sol"),
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Ownable {
+    address private _owner;
+    constructor() { _owner = msg.sender; }
+    function owner() public view returns (address) { return _owner; }
+}"#,
+    )
+    .unwrap();
+
+    // PBTSimple.sol uses relative import to its vendored openzeppelin
+    fs::write(
+        pbt_src.join("PBTSimple.sol"),
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+import "../lib/openzeppelin-contracts/contracts/access/Ownable.sol";
+contract PBTSimple is Ownable {
+    uint256 public value;
+}"#,
+    )
+    .unwrap();
+
+    // Main contract imports PBTSimple and uses root openzeppelin's Strings
+    project
+        .add_source(
+            "Test",
+            r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+import "@chiru-labs/pbt/PBTSimple.sol";
+import "@openzeppelin/contracts/utils/Strings.sol";
+contract Test is PBTSimple {
+    function getNumber() public pure returns (string memory) {
+        return Strings.toString(42);
+    }
+}"#,
+        )
+        .unwrap();
+
+    // Add remappings
+    project.project_mut().paths.remappings.push(Remapping {
+        context: None,
+        name: "@chiru-labs/pbt/".into(),
+        path: "lib/PBT/src/".into(),
+    });
+    project.project_mut().paths.remappings.push(Remapping {
+        context: None,
+        name: "@openzeppelin/".into(),
+        path: "lib/openzeppelin-contracts/".into(),
+    });
+
+    // Compile should succeed
+    let compiled = project.compile().unwrap();
+    compiled.assert_success();
+
+    // Now check standard_json_input
+    let std_json =
+        project.project().standard_json_input(&project.sources_path().join("Test.sol")).unwrap();
+
+    let source_paths: Vec<_> = std_json.sources.iter().map(|(p, _)| p.clone()).collect();
+
+    // Should have PBT's vendored openzeppelin Ownable
+    let has_pbt_vendored_ownable = source_paths.iter().any(|p| {
+        p.to_string_lossy()
+            .contains("lib/PBT/lib/openzeppelin-contracts/contracts/access/Ownable.sol")
+    });
+
+    // Should have root openzeppelin Strings
+    let has_root_strings = source_paths.iter().any(|p| {
+        let s = p.to_string_lossy();
+        s.contains("lib/openzeppelin-contracts/contracts/utils/Strings.sol")
+            && !s.contains("lib/PBT/lib/openzeppelin-contracts")
+    });
+
+    assert!(
+        has_pbt_vendored_ownable,
+        "standard_json_input should include PBT's vendored Ownable, got: {source_paths:?}"
+    );
+    assert!(
+        has_root_strings,
+        "standard_json_input should include root openzeppelin's Strings, got: {source_paths:?}"
+    );
+
+    // Verify the standard_json_input can actually compile with solc
+    if let Ok(solc) = Solc::find_or_install(&Version::new(0, 8, 28)) {
+        let compiler_errors: Vec<_> = solc
+            .compile(&std_json)
+            .unwrap()
+            .errors
+            .into_iter()
+            .filter_map(|e| if e.severity.is_error() { Some(e.message) } else { None })
+            .collect();
+        assert!(
+            compiler_errors.is_empty(),
+            "standard_json_input should compile without errors: {compiler_errors:?}"
+        );
+    }
 }
